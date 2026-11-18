@@ -1,0 +1,197 @@
+import { Button, ComboBox, LineEdit, ListView, Palette } from "std-widgets.slint";
+
+export struct DeviceRow {
+    path:   string,
+    // How deep it sits: a partition under its disk, an unlocked volume under its partition.
+    depth:  int,
+    title:  string,
+    detail: string,
+    // Where it is mounted, and how full; empty where it is not.
+    mounted: string,
+    used_percent: int,
+    io:     string,
+    drive:  bool,
+}
+
+component Info inherits Text {
+    color: Palette.foreground.transparentize(0.45);
+    font-size: 12px;
+    vertical-alignment: center;
+}
+
+component Gauge inherits Rectangle {
+    in property <int> percent;
+    height: 10px;
+    border-radius: 5px;
+    background: Palette.border;
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.percent, 0, 100) / 100;
+        border-radius: 5px;
+        background: root.percent >= 90 ? #d33 : root.percent >= 75 ? #e8a020 : Palette.accent-background;
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Storage";
+    preferred-width: 980px;
+    preferred-height: 680px;
+
+    in property <string> attached_to;
+    in-out property <string> message: "Starting...";
+
+    in property <[DeviceRow]> devices;
+    in-out property <string> selected;
+    in property <string> selected_title;
+    in property <[string]> events;
+
+    // The plan of a destructive change, and what it must be confirmed with.
+    in property <string> plan_text;
+    in property <bool> plan_allowed;
+    in property <string> plan_confirm;
+    in-out property <string> confirm_typed;
+
+    in-out property <string> passphrase;
+    in-out property <string> fstype: "ext4";
+    in-out property <string> label;
+
+    callback select(string);
+    // mount, unmount, lock, eject, power_off
+    callback act(string, string);
+    callback unlock(string, string);
+    // format or create_partition: asks the plan
+    callback plan(string, string);
+    callback carry_out();
+    callback clear_events();
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            Text { text: root.message; font-weight: 700; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; }
+            Info { text: root.attached_to; }
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+            vertical-stretch: 1;
+
+            // The drives and their devices.
+            ListView {
+                horizontal-stretch: 3;
+                for d in root.devices : Rectangle {
+                    height: 46px;
+                    background: d.path == root.selected ? Palette.selection-background.transparentize(0.6)
+                        : area.has-hover ? Palette.alternate-background : transparent;
+                    area := TouchArea { clicked => { root.select(d.path); } }
+                    HorizontalLayout {
+                        padding-left: 8px + d.depth * 18px; padding-right: 8px; spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            Text { text: d.title; overflow: elide; font-weight: d.drive ? 700 : 400; }
+                            Info { text: d.detail; overflow: elide; }
+                        }
+                        VerticalLayout {
+                            width: 230px;
+                            alignment: center;
+                            spacing: 3px;
+                            Info { text: d.mounted; overflow: elide; }
+                            if d.mounted != "" : Gauge { percent: d.used_percent; }
+                        }
+                        Info { text: d.io; width: 150px; horizontal-alignment: right; }
+                    }
+                }
+            }
+
+            // What can be done to the device selected.
+            Rectangle {
+                horizontal-stretch: 2;
+                border-radius: 6px;
+                background: Palette.alternate-background;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    alignment: start;
+                    Text { text: root.selected == "" ? "Select a device" : root.selected_title; font-weight: 700; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button { text: "Mount"; enabled: root.selected != ""; clicked => { root.act("mount", root.selected); } }
+                        Button { text: "Unmount"; enabled: root.selected != ""; clicked => { root.act("unmount", root.selected); } }
+                        Button { text: "Eject"; enabled: root.selected != ""; clicked => { root.act("eject", root.selected); } }
+                        Button { text: "Power off"; enabled: root.selected != ""; clicked => { root.act("power_off", root.selected); } }
+                    }
+                    Text { text: "Encrypted"; font-weight: 600; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        LineEdit { input-type: password; placeholder-text: "passphrase"; text <=> root.passphrase; horizontal-stretch: 1; }
+                        Button {
+                            text: "Unlock";
+                            enabled: root.selected != "" && root.passphrase != "";
+                            clicked => { root.unlock(root.selected, root.passphrase); root.passphrase = ""; }
+                        }
+                        Button { text: "Lock"; enabled: root.selected != ""; clicked => { root.act("lock", root.selected); } }
+                    }
+                    Text { text: "Destroys what is there"; font-weight: 600; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        ComboBox {
+                            model: ["ext4", "vfat", "exfat", "btrfs", "xfs", "ntfs", "f2fs"];
+                            current-value <=> root.fstype;
+                        }
+                        LineEdit { placeholder-text: "label"; text <=> root.label; horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button { text: "Plan a format"; enabled: root.selected != ""; clicked => { root.plan("format", root.selected); } }
+                        Button { text: "Plan a partition"; enabled: root.selected != ""; clicked => { root.plan("create_partition", root.selected); } }
+                    }
+                    if root.plan_text != "" : Rectangle {
+                        border-radius: 4px;
+                        background: Palette.background;
+                        height: 130px;
+                        Text {
+                            x: 8px; y: 6px; width: parent.width - 16px;
+                            text: root.plan_text;
+                            font-family: "monospace";
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    if root.plan_text != "" && root.plan_allowed : HorizontalLayout {
+                        spacing: 6px;
+                        LineEdit { placeholder-text: "type " + root.plan_confirm + " to confirm"; text <=> root.confirm_typed; horizontal-stretch: 1; }
+                        Button {
+                            text: "Carry out";
+                            primary: true;
+                            enabled: root.confirm_typed == root.plan_confirm;
+                            clicked => { root.carry_out(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        Text { text: "Events"; font-weight: 600; }
+        HorizontalLayout {
+            spacing: 8px;
+            ListView {
+                height: 120px;
+                horizontal-stretch: 1;
+                for line in root.events : Text {
+                    text: line;
+                    font-family: "monospace";
+                    font-size: 12px;
+                    height: 18px;
+                    overflow: elide;
+                }
+            }
+            VerticalLayout {
+                alignment: start;
+                Button { text: "Clear"; clicked => { root.clear_events(); } }
+            }
+        }
+    }
+}

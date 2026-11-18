@@ -1,0 +1,111 @@
+manifest: 1
+id: com.yoke.storage
+protocol: 1
+streams:
+  - id: storage.devices
+    tolerates_loss: true
+  - id: storage.usage
+    tolerates_loss: true
+  - id: storage.io
+    tolerates_loss: true
+commands:
+  - id: storage.mount
+  - id: storage.unmount
+  - id: storage.unlock
+  - id: storage.lock
+  - id: storage.eject
+  - id: storage.power-off
+  - id: storage.format
+  - id: storage.partition.create
+queries:
+  - id: storage.devices
+  - id: storage.mounts
+  - id: storage.usage
+  - id: storage.io
+  - id: storage.health
+  - id: storage.permissions
+  - id: storage.plan
+occurrences:
+  - id: storage.drive.added
+  - id: storage.drive.removed
+  - id: storage.mounted
+  - id: storage.unmounted
+  - id: storage.drive.failing
+  - id: storage.space.low
+  - id: storage.job.finished
+capabilities:
+  - name: query.storage.devices.answer
+    governs:
+      query: storage.devices
+  - name: query.storage.mounts.answer
+    governs:
+      query: storage.mounts
+  - name: query.storage.usage.answer
+    governs:
+      query: storage.usage
+  - name: query.storage.io.answer
+    governs:
+      query: storage.io
+  - name: query.storage.health.answer
+    governs:
+      query: storage.health
+  - name: query.storage.permissions.answer
+    governs:
+      query: storage.permissions
+  - name: query.storage.plan.answer
+    governs:
+      query: storage.plan
+  - name: command.storage.mount.accept
+    governs:
+      command: storage.mount
+  - name: command.storage.unmount.accept
+    governs:
+      command: storage.unmount
+  - name: command.storage.unlock.accept
+    governs:
+      command: storage.unlock
+  - name: command.storage.lock.accept
+    governs:
+      command: storage.lock
+  - name: command.storage.eject.accept
+    governs:
+      command: storage.eject
+  - name: command.storage.power-off.accept
+    governs:
+      command: storage.power-off
+  - name: command.storage.format.accept
+    governs:
+      command: storage.format
+  - name: command.storage.partition.create.accept
+    governs:
+      command: storage.partition.create
+  - name: stream.storage.devices.publish
+    governs:
+      stream: storage.devices
+  - name: stream.storage.usage.publish
+    governs:
+      stream: storage.usage
+  - name: stream.storage.io.publish
+    governs:
+      stream: storage.io
+  - name: event.storage.drive.added.report
+    governs:
+      occurrence: storage.drive.added
+  - name: event.storage.drive.removed.report
+    governs:
+      occurrence: storage.drive.removed
+  - name: event.storage.mounted.report
+    governs:
+      occurrence: storage.mounted
+  - name: event.storage.unmounted.report
+    governs:
+      occurrence: storage.unmounted
+  - name: event.storage.drive.failing.report
+    governs:
+      occurrence: storage.drive.failing
+  - name: event.storage.space.low.report
+    governs:
+      occurrence: storage.space.low
+  - name: event.storage.job.finished.report
+    governs:
+      occurrence: storage.job.finished

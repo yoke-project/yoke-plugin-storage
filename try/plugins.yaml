@@ -1,0 +1,8 @@
+plugins:
+  - id: com.yoke.storage
+    unit: storage
+    source: ..
+    tag: null
+    arch: x86_64
+    digest: sha256:1c974c4a7c9215f7a12eea27baedbae19fafcdd00755163cee5b72df16d0a994
+    taken: 2026-11-18T02:21:14Z

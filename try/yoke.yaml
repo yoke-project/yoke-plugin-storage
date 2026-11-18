@@ -1,0 +1,15 @@
+model: 1
+id: com.yoke.storage-try
+version: 0.1.0
+arch: x86_64
+core: ">=0.15.0"
+units:
+  storage:
+    kind: plugin
+    plugin: com.yoke.storage
+    exec: components/plugins/storage
+    digest: sha256:6b7d63833b450ae8e2146800092ad22bccd28aaacae0359f9e8faec95cf068ac
+channels:
+  panel:
+    transport: local
+    clients: single

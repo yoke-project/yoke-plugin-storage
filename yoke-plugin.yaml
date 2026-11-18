@@ -1,0 +1,9 @@
+plugin: 1
+id: com.yoke.storage
+language: rust
+program: storage
+manifest: plugin/com.yoke.storage.yaml
+build:
+  in: plugin/
+  run: cargo build --release --target "$YOKE_RUST_TARGET" && cp "target/$YOKE_RUST_TARGET/release/storage" "$YOKE_OUT/storage"
+architectures: [x86_64, aarch64]
