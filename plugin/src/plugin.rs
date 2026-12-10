@@ -2,7 +2,8 @@
 //! questions, commands, streams and occurrences.
 //!
 //! - **`storage.devices` is a question and a stream of the same record**, with a sequence: every drive and
-//!   every block device, whole, read again whenever UDisks2 says one changed. A client that subscribes
+//!   every block device, whole, read again whenever UDisks2, or the kernel where there is no UDisks2, says
+//!   one changed. The record names the `backend` it was read from. A client that subscribes
 //!   and then asks holds the present, and drops what the stream brings at or below the sequence it was
 //!   answered with. A change is counted once, whether or not the stream flows.
 //! - **`storage.usage` and `storage.io` are readings**: the free space of every filesystem mounted from a
@@ -154,7 +155,7 @@ impl Config {
                     c.usage_interval = number(1000, 3_600_000).map_or(c.usage_interval, Duration::from_millis)
                 }
                 "--space-low-percent" => c.space_low_percent = number(0, 99).map_or(c.space_low_percent, |n| n as u8),
-                "--allow" | "--protect" => {
+                "--allow" | "--protect" | "--backend" => {
                     it.next();
                 }
                 other => unread.push(format!("{other} is not an argument of the Plugin")),
@@ -550,13 +551,17 @@ impl Storage {
 
     /// How the unit is: a grade and a line, from the last picture.
     pub fn health(&self) -> (u8, String) {
-        let Ok(_) = &self.backend else {
-            return (50, "no UDisks2: every question and command is failed as unavailable".into());
+        let Ok(b) = &self.backend else {
+            return (50, "neither UDisks2 nor the kernel's files: every question and command is failed as unavailable".into());
         };
         let picture = self.picture.lock().unwrap();
-        let Some(p) = picture.as_ref() else { return (30, "UDisks2 has given no picture yet".into()) };
+        let Some(p) = picture.as_ref() else { return (30, format!("{} has given no picture yet", b.name())) };
         let failing: Vec<String> = p.drives.iter().filter(|d| d.failing == Some(true)).map(drive_name).collect();
-        let line = format!("UDisks2: {} drive(s), {} block device(s)", p.drives.len(), p.devices.len());
+        let line = if b.read_only() {
+            format!("kernel, read-only (no UDisks2): {} drive(s), {} block device(s)", p.drives.len(), p.devices.len())
+        } else {
+            format!("UDisks2: {} drive(s), {} block device(s)", p.drives.len(), p.devices.len())
+        };
         if failing.is_empty() {
             (0, line)
         } else {
@@ -570,7 +575,7 @@ impl Storage {
         let Ok(b) = &self.backend else { return Ok(()) };
         let _one = self.refreshing.lock().await;
         let Ok(now) = b.snapshot().await else { return Ok(()) };
-        let body = json!({ "drives": now.drives, "devices": now.devices });
+        let body = json!({ "backend": b.name(), "drives": now.drives, "devices": now.devices });
         let record = {
             let mut devices = self.devices.lock().unwrap();
             (devices.body != body).then(|| devices.count(body))
@@ -731,6 +736,12 @@ impl Storage {
     /// The plan of an action, from a fresh reading.
     async fn plan(&self, mut action: Action) -> Result<(Action, guard::Plan), Error> {
         let b = self.udisks()?;
+        if b.read_only() {
+            return Err(Error::Storage(StorageError::Unsupported(format!(
+                "the {} backend only reads: mounting, formatting and partitioning are UDisks2's, which this host does not run",
+                b.name()
+            ))));
+        }
         let snap = b.snapshot().await?;
         let device = Self::resolve(&snap, action.device());
         match &mut action {
@@ -806,7 +817,8 @@ impl Storage {
             }
             PERMISSIONS => {
                 let _: NoInput = input(query, payload)?;
-                json!({ "schema": SCHEMA, "permissions": self.udisks()?.permissions().await? })
+                let b = self.udisks()?;
+                json!({ "schema": SCHEMA, "backend": b.name(), "permissions": b.permissions().await? })
             }
             PLAN => {
                 let r: Request = input(query, payload)?;

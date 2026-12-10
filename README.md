@@ -2,7 +2,8 @@
 
 A Yoke Plugin that reads and drives the host's storage through UDisks2: the drives and every block
 device on them, the mounts, the free space, the I/O, a drive's health — and mounting, unlocking,
-ejecting, powering off, formatting and partitioning, each planned and guarded.
+ejecting, powering off, formatting and partitioning, each planned and guarded. On a host with no UDisks2
+it reads the same picture from the kernel, and changes nothing.
 
 | | |
 | --- | --- |
@@ -55,7 +56,35 @@ holds.
 The application sets among the unit's arguments `--allow` and `--protect`, as many times as needed,
 `--io-interval-ms` (2000), `--usage-interval-ms` (10000) and `--space-low-percent` (10; 0 for never).
 
-A host without UDisks2 has every question and command failed as `unavailable`.
+`--backend udisks2|kernel` names the backend; unnamed, it is UDisks2 where it answers and the kernel
+where it does not.
+
+## A host with no UDisks2
+
+The `kernel` backend reads what the kernel holds, behind the same contract, and changes nothing. The
+record of `storage.devices` and the answer of `storage.permissions` name the `backend`, and so does the
+unit's health.
+
+- **The devices** come from `/sys/block`, or from `/proc/partitions` where it cannot be read: each disk
+  and its partitions, their size, removable and read-only, and the model and serial where sysfs has
+  them. They are read again at the kernel's uevent, from its netlink socket, whether udev, BusyBox's
+  mdev or nothing manages `/dev`.
+- **The mounts** come from `/proc/self/mountinfo`, read again when `poll` says it changed; the space and
+  the I/O are read as with UDisks2. A partition's filesystem, label and UUID are given where it is
+  mounted or where udev's database holds them (`/run/udev/data`). Elsewhere they are absent: no
+  superblock is read and no program is run.
+- **The health is what the kernel tells.** `storage.health` gives a device's `state`, an eMMC's
+  `life_time` (two estimates, in tenths of its life, `11` past it) and `pre_eol` (`normal`, `warning`,
+  `urgent`), a software RAID array it is in that misses a member (`raid`), and a temperature where hwmon
+  has one. SMART is not read: `passed` is absent, never guessed. `storage.drive.failing` is reported
+  only on what is known: an eMMC whose end of life is urgent, or whose estimated life is used up.
+- **Every command, and `storage.plan`, answer `unsupported`.** Mounting, formatting and partitioning are
+  UDisks2's, with its guards. An image that must act on its disks carries UDisks2, which meta-oe
+  provides.
+
+This is the pool's rule for a host without the service a Plugin acts through: the Plugin reads what the
+kernel holds, says which backend it uses, and acts on nothing by its own hands. Where neither UDisks2
+nor the kernel's files can be read, every question and command is failed as `unavailable`.
 
 Take it into an application with `yoke-compose add plugin https://github.com/yoke-project/yoke-plugin-storage@<tag>`.
 Build it with `yoke-compose build`, and try it from `try/`.

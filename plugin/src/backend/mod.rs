@@ -2,13 +2,15 @@
 //!
 //! [`StorageBackend`] is what the Plugin needs of the host: the drives and the block devices as they stand,
 //! the kernel's mounts, swaps, counters and free space, a drive's health, what polkit allows, and the
-//! changes UDisks2 carries out. [`udisks::Udisks`] is the real one; a test stands a fake in its place.
+//! changes UDisks2 carries out. [`udisks::Udisks`] is the real one; [`sysfs::Kernel`] reads what the kernel
+//! holds where UDisks2 is not there, and does nothing; a test stands a fake in their place.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 pub mod kernel;
+pub mod sysfs;
 pub mod udisks;
 
 #[derive(Debug)]
@@ -225,7 +227,7 @@ pub struct DiskStat {
 }
 
 /// A drive's health, as its own self-assessment and its sensors say it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Health {
     pub drive: String,
     pub available: bool,
@@ -238,6 +240,18 @@ pub struct Health {
     pub temperature_c: Option<f64>,
     pub power_on_hours: Option<u64>,
     pub bad_sectors: Option<i64>,
+    /// The kernel's state of the device: `running`, `offline`, `blocked`. The kernel backend's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// An eMMC's two estimates of the life it used, in tenths, `11` past it. The kernel backend's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life_time: Option<Vec<u8>>,
+    /// An eMMC's reserved blocks: `normal`, `warning` or `urgent`. The kernel backend's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_eol: Option<String>,
+    /// A software RAID array the drive is in that misses a member. The kernel backend's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raid: Option<String>,
 }
 
 impl Health {
@@ -251,6 +265,7 @@ impl Health {
             temperature_c: None,
             power_on_hours: None,
             bad_sectors: None,
+            ..Default::default()
         }
     }
 }
@@ -309,6 +324,14 @@ pub struct PartitionRequest {
 
 #[async_trait]
 pub trait StorageBackend: Send + Sync + 'static {
+    /// `udisks2`, or `kernel` where there is none.
+    fn name(&self) -> &'static str {
+        "udisks2"
+    }
+    /// It reads and does nothing: every command, and its plan, is unsupported.
+    fn read_only(&self) -> bool {
+        false
+    }
     async fn snapshot(&self) -> Result<Snapshot, StorageError>;
     async fn health(&self, drive: &str) -> Result<Health, StorageError>;
     async fn permissions(&self) -> Result<Vec<Permission>, StorageError>;

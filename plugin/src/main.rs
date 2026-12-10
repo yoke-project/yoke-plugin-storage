@@ -1,7 +1,10 @@
 //! storage: the host's drives, block devices, mounts, free space and I/O as a Yoke Plugin unit.
 //!
-//!   storage [--allow <pattern>]... [--protect <pattern>]... [--io-interval-ms N] [--usage-interval-ms N]
-//!           [--space-low-percent N]
+//!   storage [--backend udisks2|kernel] [--allow <pattern>]... [--protect <pattern>]... [--io-interval-ms N]
+//!           [--usage-interval-ms N] [--space-low-percent N]
+//!
+//! The backend is UDisks2 where it answers and the kernel, read-only, where it does not, unless the
+//! application names one.
 //!
 //! The patterns name the devices a command may change and those it never does, by their node, `*`
 //! standing for any run of characters. The intervals are how often `storage.io` and `storage.usage` read
@@ -10,6 +13,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use storage::backend::sysfs::Kernel;
 use storage::backend::udisks::Udisks;
 use storage::backend::StorageBackend;
 use storage::plugin::{declaration, handle, Config, Storage, IO, USAGE};
@@ -36,7 +40,24 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let backend = Udisks::connect().await.map(|b| b as Arc<dyn StorageBackend>);
+    let named = args.iter().position(|a| a == "--backend").and_then(|i| args.get(i + 1)).map(String::as_str);
+    let kernel = || Kernel::connect().map(|b| b as Arc<dyn StorageBackend>);
+    let backend = match named {
+        Some("kernel") => kernel(),
+        Some("udisks2") => Udisks::connect().await.map(|b| b as Arc<dyn StorageBackend>),
+        _ => match Udisks::connect().await {
+            Ok(b) => Ok(b as Arc<dyn StorageBackend>),
+            Err(_) => kernel(),
+        },
+    };
+    let unread: Vec<String> = match named {
+        Some(n) if n != "kernel" && n != "udisks2" => {
+            let mut u = unread;
+            u.push(format!("--backend takes udisks2 or kernel, not {n}"));
+            u
+        }
+        _ => unread,
+    };
     let mut said = backend.as_ref().ok().map(|b| b.subscribe());
     let storage = Storage::new(backend, config);
     if let Err(err) = storage.refresh(unit.as_ref()).await {
@@ -97,7 +118,7 @@ async fn main() {
                 }
                 Err(RecvError::Closed) => {
                     said = None;
-                    let _ = unit.health(50, "UDisks2 went away").await;
+                    let _ = unit.health(50, "the backend can no longer tell a change").await;
                 }
             },
             // The readings are taken only while their stream flows.

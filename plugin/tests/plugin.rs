@@ -134,6 +134,7 @@ impl StorageBackend for Fake {
                 temperature_c: Some(41.0),
                 power_on_hours: Some(1200),
                 bad_sectors: None,
+                ..Default::default()
             },
             _ => Health::unavailable(drive, "UDisks2 reads no self-assessment from this drive"),
         })
@@ -673,4 +674,37 @@ async fn an_undeclared_question_or_command_is_left_alone() {
     handle(&core, &command(DEVICES, ""), &s).await.unwrap();
     assert!(core.take().is_empty());
     assert!(fake.done().is_empty());
+}
+
+/// The kernel backend on a tree of its own: one USB stick, one partition, nothing mounted.
+#[tokio::test]
+async fn with_no_udisks2_the_kernel_is_read_and_every_change_is_unsupported() {
+    use storage::backend::sysfs::{Kernel, Roots};
+    let t = tempfile::tempdir().unwrap();
+    let put = |rel: &str, content: &str| {
+        let p = t.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    };
+    put("sys/block/sda/size", "1000\n");
+    put("sys/block/sda/removable", "1\n");
+    put("sys/block/sda/device/model", "Stick\n");
+    put("sys/block/sda/sda1/partition", "1\n");
+    put("sys/block/sda/sda1/size", "900\n");
+    put("proc/self/mountinfo", "");
+    let roots = Roots { sys: t.path().join("sys"), proc: t.path().join("proc"), udev: t.path().join("udev") };
+    let k = Kernel::at(roots).unwrap();
+    let (core, s) = (Core::default(), Storage::new(Ok(k), Config::default()));
+    s.refresh(&core).await.unwrap();
+    let d = ask(&core, &s, DEVICES, "").await;
+    assert_eq!(d["backend"], "kernel");
+    assert_eq!(d["devices"].as_array().unwrap().len(), 2);
+    assert!(s.health().1.starts_with("kernel, read-only (no UDisks2)"), "{}", s.health().1);
+    assert_eq!(ask(&core, &s, PERMISSIONS, "").await["backend"], "kernel");
+
+    handle(&core, &question(PLAN, r#"{"action":"format","device":"/dev/sda1","fstype":"ext4"}"#), &s).await.unwrap();
+    let said = core.take();
+    assert!(said[0].starts_with("fail unsupported: the kernel backend only reads"), "{said:?}");
+    let ack = tell(&core, &s, MOUNT, json!({ "device": "/dev/sda1" })).await;
+    assert!(ack.contains("unsupported"), "{ack}");
 }

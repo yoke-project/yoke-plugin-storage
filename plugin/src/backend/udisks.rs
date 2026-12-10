@@ -327,6 +327,7 @@ pub fn health_from(drive: &str, ifs: &HashMap<String, Props>) -> Health {
             temperature_c: p_f64(p, "SmartTemperature").and_then(kelvin),
             power_on_hours: p_u64(p, "SmartPowerOnSeconds").map(|s| s / 3600),
             bad_sectors: p_i64(p, "SmartNumBadSectors"),
+            ..Default::default()
         };
     }
     if let Some(p) = ifs.get(I_NVME) {
@@ -342,6 +343,7 @@ pub fn health_from(drive: &str, ifs: &HashMap<String, Props>) -> Health {
             temperature_c: p_f64(p, "SmartTemperature").and_then(kelvin),
             power_on_hours: p_u64(p, "SmartPowerOnHours"),
             bad_sectors: None,
+            ..Default::default()
         };
     }
     Health::unavailable(drive, "UDisks2 reads no self-assessment from this drive: a USB bridge, a card, a virtual disk")

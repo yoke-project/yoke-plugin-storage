@@ -27,6 +27,9 @@ With `--follow`, a command goes from another terminal, as `run.sh` says:
 
     echo '{"device":"/dev/sdb1"}' | YOKE_INSTANCE=<instance> yoke unit command storage storage.mount --input -
 
+To try the Plugin as it is on a host with no UDisks2, give the unit `args: ["--backend", "kernel"]` in
+`yoke.yaml`: the panel then reads what the kernel holds, and every button is answered `unsupported`.
+
 What UDisks2 lets the account do is polkit's, apart from what the operator granted:
 `storage.permissions` says it.
 

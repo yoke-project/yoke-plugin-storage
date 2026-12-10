@@ -16,4 +16,17 @@
 | **Label** | blocking |
 | **Precondition** | the newest published programs of Yoke; UDisks2 or not |
 | **Action** | build the Plugin, take it into `try/`, run it, grant `storage.devices` and ask it |
-| **Expected** | the instance comes up; the question is answered with a sequence where UDisks2 runs, and failed as `unavailable` where none does; no disk of the runner is changed |
+| **Expected** | the instance comes up; the question is answered with a sequence, by UDisks2 where it runs and by the kernel where it does not; no disk of the runner is changed |
+
+## yoke-plugin-storage:the-watch.02 — with `--backend kernel`, the Plugin reads the runner's devices and mounts from the kernel and plans no change
+
+| Field | Value |
+| --- | --- |
+| **Cites** | specs/95.40 |
+| **Level** | L3 |
+| **Method** | check |
+| **Not applicable in** | — |
+| **Label** | blocking |
+| **Precondition** | the newest published programs of Yoke; the Plugin as `.01` took it |
+| **Action** | run it with `--backend kernel`; grant `storage.devices`, `storage.mounts` and `storage.plan`; ask the devices, the mounts, and the plan of a format |
+| **Expected** | the record names the `kernel` backend and holds a disk; the mounts hold the root; the format's plan is failed as `unsupported`; no disk of the runner is changed |
