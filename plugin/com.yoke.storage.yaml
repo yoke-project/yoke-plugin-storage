@@ -25,6 +25,7 @@ queries:
   - id: storage.health
   - id: storage.permissions
   - id: storage.plan
+  - id: storage.history
 occurrences:
   - id: storage.drive.added
   - id: storage.drive.removed
@@ -55,6 +56,9 @@ capabilities:
   - name: query.storage.plan.answer
     governs:
       query: storage.plan
+  - name: query.storage.history.answer
+    governs:
+      query: storage.history
   - name: command.storage.mount.accept
     governs:
       command: storage.mount

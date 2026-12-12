@@ -115,7 +115,9 @@ impl Fake {
 }
 
 fn stat(name: &str, sectors: u64, io_ms: u64) -> DiskStat {
-    DiskStat { name: name.into(), reads: sectors / 8, sectors_read: sectors, writes: 0, sectors_written: sectors / 2, in_flight: 1, io_ms }
+    // The disks whole of the cases; a partition (`nvme0n1p1`), a volume (`dm-0`) and a loop device are not.
+    let disk = matches!(name, "nvme0n1" | "sda" | "sdb");
+    DiskStat { name: name.into(), reads: sectors / 8, sectors_read: sectors, writes: 0, sectors_written: sectors / 2, in_flight: 1, io_ms, disk }
 }
 
 #[async_trait]
@@ -646,7 +648,9 @@ async fn a_command_still_running_is_acknowledged_accepted_and_its_end_reported()
 #[tokio::test]
 async fn without_udisks_every_question_and_command_is_failed_with_the_reason() {
     let core = Core::default();
-    let s = Storage::new(Err(StorageError::Unavailable("UDisks2 does not answer".into())), Config::default());
+    // The history kept, so that it is offered too: one the application keeps none of is unsupported first.
+    let config = Config { history_seconds: 3600, ..Default::default() };
+    let s = Storage::new(Err(StorageError::Unavailable("UDisks2 does not answer".into())), config);
     s.refresh(&core).await.unwrap();
     for q in QUERIES {
         handle(&core, &question(q, if q == PLAN { r#"{"action":"mount","device":"/dev/sdb1"}"# } else { "" }), &s).await.unwrap();
@@ -708,3 +712,128 @@ async fn with_no_udisks2_the_kernel_is_read_and_every_change_is_unsupported() {
     let ack = tell(&core, &s, MOUNT, json!({ "device": "/dev/sda1" })).await;
     assert!(ack.contains("unsupported"), "{ack}");
 }
+
+/// The Plugin with a history kept an hour, read every second.
+fn kept(fake: &Arc<Fake>) -> Arc<Storage> {
+    let config = Config { history_seconds: 3600, history_step: Duration::from_millis(1000), ..Default::default() };
+    Storage::new(Ok(fake.clone()), config)
+}
+
+#[tokio::test]
+async fn the_history_is_off_unless_the_application_keeps_one() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let s = storage(&fake);
+    s.read_history().unwrap();
+    handle(&core, &question(HISTORY, ""), &s).await.unwrap();
+    assert_eq!(core.take(), ["fail unsupported: the application keeps no history: --history-seconds is 0"]);
+    assert_eq!(ask(&core, &s, IO, "").await["sequence"], 1, "nothing was read for it");
+}
+
+#[test]
+fn the_arguments_of_the_history() {
+    let args = |a: &[&str]| Config::from_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let (c, unread) = args(&[]);
+    assert_eq!((c.history_seconds, c.history_step, unread.len()), (0, Duration::from_millis(10_000), 0));
+    let (c, unread) = args(&["--history-seconds", "21600", "--history-step-ms", "5000"]);
+    assert_eq!((c.history_seconds, c.history_step, unread.len()), (21600, Duration::from_millis(5000), 0));
+    let (c, unread) = args(&["--history-step-ms", "10"]);
+    assert_eq!((c.history_step, unread), (Duration::from_millis(10_000), vec!["--history-step-ms takes a number from 1000 to 3600000".to_string()]));
+}
+
+#[tokio::test]
+async fn each_disk_whole_keeps_its_history_joined_to_the_stream_by_its_sequence() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let s = kept(&fake);
+    let empty = ask(&core, &s, HISTORY, "{}").await;
+    assert_eq!((empty["sequence"].clone(), empty["since_ms"].clone(), empty["series"].clone()), (json!(0), Value::Null, json!([])));
+
+    // A disk, a partition of it, a volume and a loop device: only the disk keeps a history.
+    for step in 1..=3u64 {
+        *fake.stats.lock().unwrap() =
+            vec![stat("nvme0n1", step * 4096, step * 100), stat("nvme0n1p1", step * 4096, step * 100), stat("dm-0", step * 4096, 0), stat("loop0", 8, 0)];
+        s.read_history().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let a = ask(&core, &s, HISTORY, r#"{"stream":"storage.io"}"#).await;
+    assert_eq!((a["schema"].clone(), a["stream"].clone(), a["sequence"].clone(), a["step_ms"].clone()), (json!(1), json!(IO), json!(3), json!(1000)));
+    let names: Vec<&str> = a["series"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["nvme0n1.read_bps", "nvme0n1.write_bps", "nvme0n1.busy_percent"]);
+    assert_eq!((a["series"][0]["unit"].clone(), a["series"][2]["unit"].clone()), (json!("B/s"), json!("%")));
+    let read = a["series"][0]["points"].as_array().unwrap();
+    assert_eq!(read.len(), 2, "the first reading measures nothing yet: {a}");
+    assert!(read.iter().all(|p| p["value"].as_f64().unwrap() > 10_000.0), "{a}");
+
+    // A late interface: subscribed, the stream's reading counts in the same sequence as the history's.
+    s.activated(&core, IO).await.unwrap();
+    assert_eq!(json_of(&core.take()[0], 2)["sequence"], 4);
+    s.read_history().unwrap();
+    assert_eq!(ask(&core, &s, HISTORY, "{}").await["sequence"], 5);
+    s.read_io(&core).await.unwrap();
+    assert_eq!(json_of(&core.take()[0], 2)["sequence"], 6, "dropped at or below 5, kept above");
+
+    // One series asked for, and what is refused.
+    let busy = ask(&core, &s, HISTORY, r#"{"series":["nvme0n1.busy_percent"],"points":10}"#).await;
+    assert_eq!(busy["series"].as_array().unwrap().len(), 1);
+    for (payload, said) in [
+        (r#"{"stream":"storage.usage"}"#, "fail not_found: storage.usage keeps no history"),
+        (r#"{"series":["nvme0n1p1.read_bps"]}"#, "fail not_found: storage.io keeps no series nvme0n1p1.read_bps"),
+        (r#"{"points":1}"#, "fail invalid: points is 1"),
+        (r#"{"seconds":0}"#, "fail invalid: seconds is 0"),
+        (r#"{"disk":"nvme0n1"}"#, "fail invalid: the payload is not what storage.history takes"),
+    ] {
+        handle(&core, &question(HISTORY, payload), &s).await.unwrap();
+        let got = core.take();
+        assert!(got[0].starts_with(said), "{payload}: {got:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_disk_that_comes_starts_its_history_and_one_that_goes_takes_it_away() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let s = kept(&fake);
+    for step in 1..=3u64 {
+        *fake.stats.lock().unwrap() = vec![stat("nvme0n1", step * 4096, step * 10)];
+        s.read_history().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let since = ask(&core, &s, HISTORY, "{}").await["since_ms"].as_u64().unwrap();
+
+    // A stick plugged in: its history starts at its first reading; the disk's goes on.
+    for step in 4..=5u64 {
+        *fake.stats.lock().unwrap() = vec![stat("nvme0n1", step * 4096, step * 10), stat("sda", step * 512, step)];
+        s.read_history().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let both = ask(&core, &s, HISTORY, "{}").await;
+    assert_eq!(both["series"].as_array().unwrap().len(), 6);
+    assert_eq!(both["since_ms"], since, "the oldest moment any disk keeps");
+    let sda = ask(&core, &s, HISTORY, r#"{"series":["sda.read_bps"]}"#).await;
+    assert_eq!(sda["series"][0]["points"].as_array().unwrap().len(), 1, "measured from its first reading: {sda}");
+
+    // The stick pulled out: its series go with it.
+    *fake.stats.lock().unwrap() = vec![stat("nvme0n1", 6 * 4096, 60)];
+    s.read_history().unwrap();
+    let after = ask(&core, &s, HISTORY, "{}").await;
+    let names: Vec<&str> = after["series"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["nvme0n1.read_bps", "nvme0n1.write_bps", "nvme0n1.busy_percent"]);
+    handle(&core, &question(HISTORY, r#"{"series":["sda.read_bps"]}"#), &s).await.unwrap();
+    assert!(core.take()[0].starts_with("fail not_found: "));
+}
+
+#[tokio::test]
+async fn many_disks_over_six_hours_stay_within_one_answer() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let config = Config { history_seconds: 6 * 3600, history_step: Duration::from_millis(1000), ..Default::default() };
+    let s = Storage::new(Ok(fake.clone()), config);
+    let disks = ["nvme0n1", "sda", "sdb"];
+    // Read as fast as the case runs: the instants are close, and the history holds every reading.
+    for step in 1..=4000u64 {
+        *fake.stats.lock().unwrap() = disks.iter().map(|d| stat(d, step * 4096, step)).collect();
+        s.read_history().unwrap();
+    }
+    let a = ask(&core, &s, HISTORY, "{}").await;
+    let total: usize = a["series"].as_array().unwrap().iter().map(|s| s["points"].as_array().unwrap().len()).sum();
+    assert!(total <= 10_000, "{total} points");
+    assert_eq!(a["series"].as_array().unwrap().len(), 9);
+}
+

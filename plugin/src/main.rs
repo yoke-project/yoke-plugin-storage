@@ -1,14 +1,16 @@
 //! storage: the host's drives, block devices, mounts, free space and I/O as a Yoke Plugin unit.
 //!
 //!   storage [--backend udisks2|kernel] [--allow <pattern>]... [--protect <pattern>]... [--io-interval-ms N]
-//!           [--usage-interval-ms N] [--space-low-percent N]
+//!           [--usage-interval-ms N] [--space-low-percent N] [--history-seconds N] [--history-step-ms N]
 //!
 //! The backend is UDisks2 where it answers and the kernel, read-only, where it does not, unless the
 //! application names one.
 //!
 //! The patterns name the devices a command may change and those it never does, by their node, `*`
 //! standing for any run of characters. The intervals are how often `storage.io` and `storage.usage` read
-//! while they flow; below the share of free space a filesystem is reported low.
+//! while they flow; below the share of free space a filesystem is reported low. The history, off unless
+//! `--history-seconds` is given, reads the disks' I/O every `--history-step-ms` whether or not anyone
+//! watches.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,6 +80,9 @@ async fn main() {
     // After a suspension the missed readings are skipped, not caught up in a burst.
     io_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     usage_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // The history, where the application keeps one, reads on a clock of its own.
+    let mut history_tick = tokio::time::interval(storage.config().history_step);
+    history_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("storage listens for SIGTERM");
     loop {
@@ -131,6 +136,9 @@ async fn main() {
                 if storage.flows(USAGE) {
                     let _ = storage.read_usage(unit.as_ref()).await;
                 }
+            }
+            _ = history_tick.tick(), if storage.keeps_history() => {
+                let _ = storage.read_history();
             }
             _ = term.recv() => {
                 // Asked to stop: close the Session in order, and leave once it has ended.

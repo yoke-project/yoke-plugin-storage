@@ -10,6 +10,10 @@
 //!   block device, and the I/O of every device, read at the interval the application sets and only while
 //!   the stream flows. Each reading is counted, and a question answers the last one with its sequence; asked
 //!   while its stream does not flow, it reads at once.
+//! - **The disks keep a recent history of their I/O where the application asks for one**
+//!   (`--history-seconds`): read on a clock of its own, every `--history-step-ms`, whether or not
+//!   `storage.io` flows, counted in its sequence, and answered by `storage.history`. A disk whole, never a
+//!   partition; a disk that goes takes its history with it.
 //! - **Reading is never limited; a change is a command.** Every command is planned first by the guard,
 //!   from a fresh reading: the system's own devices are never changed, and the application's `--allow` and
 //!   `--protect` say which others may be. Formatting and partitioning destroy what is there, so they are
@@ -21,7 +25,7 @@
 //! - **Every occurrence carries its facts as JSON in its detail**, which is what an interface client
 //!   receives; the line is for the log.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +39,7 @@ use crate::backend::{
     DiskStat, Drive, FormatRequest, MountEntry, PartitionRequest, Secret, Snapshot, StorageBackend, StorageError,
 };
 use crate::guard::{self, Action, Policy, Verb};
+use crate::history::{History, Refusal, Series, MAX_POINTS};
 
 pub const PLUGIN: &str = "com.yoke.storage";
 /// The format every answer, sample and detail states as `schema`.
@@ -54,7 +59,9 @@ pub const HEALTH: &str = "storage.health";
 pub const PERMISSIONS: &str = "storage.permissions";
 /// What a command would do, and why it would be refused, without doing it.
 pub const PLAN: &str = "storage.plan";
-pub const QUERIES: [&str; 7] = [DEVICES, MOUNTS, USAGE, IO, HEALTH, PERMISSIONS, PLAN];
+/// The disks' recent I/O, where the application keeps it.
+pub const HISTORY: &str = "storage.history";
+pub const QUERIES: [&str; 8] = [DEVICES, MOUNTS, USAGE, IO, HEALTH, PERMISSIONS, PLAN, HISTORY];
 
 pub const MOUNT: &str = "storage.mount";
 pub const UNMOUNT: &str = "storage.unmount";
@@ -122,6 +129,11 @@ pub struct Config {
     /// Below this share of free space a filesystem is reported low: `--space-low-percent`, 10 by
     /// default, 0 for never.
     pub space_low_percent: u8,
+    /// How far back the disks' I/O history goes: `--history-seconds`, 0 by default, none.
+    pub history_seconds: u64,
+    /// How often the history reads, whether or not `storage.io` flows: `--history-step-ms`, 10000 by
+    /// default.
+    pub history_step: Duration,
 }
 
 impl Default for Config {
@@ -131,6 +143,8 @@ impl Default for Config {
             io_interval: Duration::from_millis(2000),
             usage_interval: Duration::from_millis(10_000),
             space_low_percent: 10,
+            history_seconds: 0,
+            history_step: Duration::from_millis(10_000),
         }
     }
 }
@@ -155,6 +169,10 @@ impl Config {
                     c.usage_interval = number(1000, 3_600_000).map_or(c.usage_interval, Duration::from_millis)
                 }
                 "--space-low-percent" => c.space_low_percent = number(0, 99).map_or(c.space_low_percent, |n| n as u8),
+                "--history-seconds" => c.history_seconds = number(0, 7 * 86_400).unwrap_or(c.history_seconds),
+                "--history-step-ms" => {
+                    c.history_step = number(1000, 3_600_000).map_or(c.history_step, Duration::from_millis)
+                }
                 "--allow" | "--protect" | "--backend" => {
                     it.next();
                 }
@@ -172,6 +190,10 @@ pub enum Error {
     Invalid(String),
     /// The guard said no: the reasons, one after the other.
     Refused(String),
+    /// What was asked for is not kept.
+    NotFound(String),
+    /// What this deployment will never give, as the application set it up.
+    Unsupported(String),
     Storage(StorageError),
 }
 
@@ -186,6 +208,8 @@ pub fn code(e: &Error) -> &'static str {
     match e {
         Error::Invalid(_) => "invalid",
         Error::Refused(_) => "refused",
+        Error::NotFound(_) => "not_found",
+        Error::Unsupported(_) => "unsupported",
         Error::Storage(e) => match e {
             StorageError::Unavailable(_) => "unavailable",
             StorageError::NotFound(_) => "not_found",
@@ -202,7 +226,7 @@ pub fn code(e: &Error) -> &'static str {
 /// UDisks2 is handed a passphrase and never says it back.
 pub fn message(e: &Error) -> String {
     match e {
-        Error::Invalid(m) | Error::Refused(m) => m.clone(),
+        Error::Invalid(m) | Error::Refused(m) | Error::NotFound(m) | Error::Unsupported(m) => m.clone(),
         Error::Storage(e) => e.to_string(),
     }
 }
@@ -230,6 +254,29 @@ pub struct NoInput {}
 pub struct MountsInput {
     /// The pseudo filesystems too: proc, tmpfs, cgroup, overlays.
     pub all: bool,
+}
+
+/// What `storage.history` takes.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoryInput {
+    /// `storage.io`, the one stream with a history; it is the one when absent.
+    pub stream: Option<String>,
+    /// The series wanted, by name; all when absent.
+    pub series: Option<Vec<String>>,
+    /// The span back from now; all that is kept when absent.
+    pub seconds: Option<u64>,
+    /// At most how many points a series.
+    pub points: Option<usize>,
+}
+
+/// The series a disk's history keeps, named after it, in the order [`Storage::read_history`] gives them.
+pub fn disk_series(disk: &str) -> Vec<Series> {
+    vec![
+        Series::new(format!("{disk}.read_bps"), Some("B/s")),
+        Series::new(format!("{disk}.write_bps"), Some("B/s")),
+        Series::new(format!("{disk}.busy_percent"), Some("%")),
+    ]
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -483,10 +530,14 @@ impl Counted {
     }
 }
 
-/// The I/O readings, and the counters the next one is measured from.
+/// The I/O readings, and the counters the next one is measured from — the stream's, while it flows, and
+/// the history's, each on its own clock, so that each rate is the mean over its own interval. Then each
+/// disk's history, by its name.
 struct Io {
     counted: Counted,
     previous: Option<(Instant, Vec<DiskStat>)>,
+    history_previous: Option<(Instant, Vec<DiskStat>)>,
+    histories: BTreeMap<String, History>,
 }
 
 pub type Backend = Result<Arc<dyn StorageBackend>, StorageError>;
@@ -517,7 +568,7 @@ impl Storage {
             picture: Mutex::new(None),
             usage: Mutex::new(Counted::new()),
             low: Mutex::new(BTreeSet::new()),
-            io: Mutex::new(Io { counted: Counted::new(), previous: None }),
+            io: Mutex::new(Io { counted: Counted::new(), previous: None, history_previous: None, histories: BTreeMap::new() }),
             refreshing: tokio::sync::Mutex::new(()),
             devices_flow: AtomicBool::new(false),
             usage_flows: AtomicBool::new(false),
@@ -654,6 +705,32 @@ impl Storage {
     /// One reading of the I/O, measured from the one before: counted, and emitted where it flows. The
     /// first reading has nothing to be measured from, and says no rates.
     pub async fn read_io(&self, u: &impl Acts) -> Result<Value, Error> {
+        let record = self.measure(false)?;
+        if self.flows(IO) {
+            let _ = u.emit(IO, record.to_string().into_bytes()).await;
+        }
+        Ok(record)
+    }
+
+    /// Whether the application keeps a history of the disks' I/O, which the caller reads it for on a
+    /// clock of the history's step.
+    pub fn keeps_history(&self) -> bool {
+        self.config.history_seconds > 0
+    }
+
+    /// One reading for the history, on its own clock, where the application keeps one: counted in
+    /// `storage.io`'s sequence, never emitted.
+    pub fn read_history(&self) -> Result<(), Error> {
+        if self.keeps_history() {
+            self.measure(true)?;
+        }
+        Ok(())
+    }
+
+    /// Reads the counters and measures them from the last reading on the same clock, and counts the
+    /// reading. The history's is also folded into each disk's history: a disk seen for the first time
+    /// starts one, a disk gone takes its own away.
+    fn measure(&self, for_history: bool) -> Result<Value, Error> {
         let b = self.udisks()?;
         let stats: Vec<DiskStat> = b
             .diskstats()?
@@ -661,38 +738,130 @@ impl Storage {
             .filter(|s| !["loop", "ram", "zram"].iter().any(|p| s.name.starts_with(p)))
             .collect();
         let at = Instant::now();
-        let record = {
-            let mut io = self.io.lock().unwrap();
-            let (interval_ms, devices) = match &io.previous {
-                Some((then, before)) => {
-                    let dt = at.duration_since(*then).as_secs_f64().max(0.001);
-                    let rates: Vec<Value> = stats
-                        .iter()
-                        .filter_map(|s| {
-                            let p = before.iter().find(|p| p.name == s.name)?;
-                            let d = |a: u64, b: u64| a.saturating_sub(b) as f64;
-                            Some(json!({
-                                "device": format!("/dev/{}", s.name),
-                                "read_bps": (d(s.sectors_read, p.sectors_read) * 512.0 / dt).round(),
-                                "write_bps": (d(s.sectors_written, p.sectors_written) * 512.0 / dt).round(),
-                                "read_iops": (d(s.reads, p.reads) / dt * 10.0).round() / 10.0,
-                                "write_iops": (d(s.writes, p.writes) / dt * 10.0).round() / 10.0,
-                                "busy_percent": ((d(s.io_ms, p.io_ms) / (dt * 10.0)).clamp(0.0, 100.0) * 10.0).round() / 10.0,
-                                "in_flight": s.in_flight,
-                            }))
-                        })
-                        .collect();
-                    (Some((dt * 1000.0).round() as u64), rates)
-                }
-                None => (None, vec![]),
-            };
-            io.previous = Some((at, stats));
-            io.counted.count(json!({ "interval_ms": interval_ms, "devices": devices }))
+        let mut guard = self.io.lock().unwrap();
+        let io = &mut *guard;
+        let previous = if for_history { &mut io.history_previous } else { &mut io.previous };
+        // Per device that was there before: read and written bytes a second, I/Os a second, busy percent.
+        let (interval_ms, measured) = match &*previous {
+            Some((then, before)) => {
+                let dt = at.duration_since(*then).as_secs_f64().max(0.001);
+                let measured: Vec<(&DiskStat, [f64; 5])> = stats
+                    .iter()
+                    .filter_map(|s| {
+                        let p = before.iter().find(|p| p.name == s.name)?;
+                        let d = |a: u64, b: u64| a.saturating_sub(b) as f64;
+                        Some((
+                            s,
+                            [
+                                (d(s.sectors_read, p.sectors_read) * 512.0 / dt).round(),
+                                (d(s.sectors_written, p.sectors_written) * 512.0 / dt).round(),
+                                (d(s.reads, p.reads) / dt * 10.0).round() / 10.0,
+                                (d(s.writes, p.writes) / dt * 10.0).round() / 10.0,
+                                ((d(s.io_ms, p.io_ms) / (dt * 10.0)).clamp(0.0, 100.0) * 10.0).round() / 10.0,
+                            ],
+                        ))
+                    })
+                    .collect();
+                (Some((dt * 1000.0).round() as u64), measured)
+            }
+            None => (None, vec![]),
         };
-        if self.flows(IO) {
-            let _ = u.emit(IO, record.to_string().into_bytes()).await;
+        let devices: Vec<Value> = measured
+            .iter()
+            .map(|(s, [r, w, ri, wi, busy])| {
+                json!({
+                    "device": format!("/dev/{}", s.name),
+                    "read_bps": r, "write_bps": w, "read_iops": ri, "write_iops": wi,
+                    "busy_percent": busy, "in_flight": s.in_flight,
+                })
+            })
+            .collect();
+        let record = io.counted.count(json!({ "interval_ms": interval_ms, "devices": devices }));
+        if for_history {
+            let (at_ms, sequence) = (io.counted.at, io.counted.sequence);
+            let disks: Vec<&DiskStat> = stats.iter().filter(|s| s.disk).collect();
+            io.histories.retain(|name, _| disks.iter().any(|d| &d.name == name));
+            let span_ms = self.config.history_seconds.saturating_mul(1000);
+            let step_ms = self.config.history_step.as_millis() as u64;
+            for d in disks {
+                let values = match measured.iter().find(|(s, _)| s.name == d.name) {
+                    Some((_, [r, w, _, _, busy])) => [Some(*r), Some(*w), Some(*busy)],
+                    None => [None; 3],
+                };
+                io.histories
+                    .entry(d.name.clone())
+                    .or_insert_with(|| History::new(disk_series(&d.name), step_ms, span_ms))
+                    .record(at_ms, sequence, &values);
+            }
+        }
+        let now = stats;
+        if for_history {
+            io.history_previous = Some((at, now));
+        } else {
+            io.previous = Some((at, now));
         }
         Ok(record)
+    }
+
+    /// The answer to `storage.history`: the disks' history at `now`, or why there is none to give. The
+    /// series of every disk in one answer, which holds at most [`MAX_POINTS`] across them.
+    pub fn history(&self, i: HistoryInput, now: u64) -> Result<Value, Error> {
+        let stream = i.stream.as_deref().unwrap_or(IO);
+        if stream != IO {
+            return Err(Error::NotFound(format!("{stream} keeps no history: {IO} is the stream with one")));
+        }
+        if !self.keeps_history() {
+            return Err(Error::Unsupported("the application keeps no history: --history-seconds is 0".into()));
+        }
+        self.udisks()?;
+        if let Some(p) = i.points.filter(|p| !(2..=MAX_POINTS).contains(p)) {
+            return Err(Error::Invalid(format!("points is {p}: it is from 2 to {MAX_POINTS}")));
+        }
+        let io = self.io.lock().unwrap();
+        let held = |h: &History| h.series().iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        let known: Vec<String> = io.histories.values().flat_map(held).collect();
+        if let Some(wanted) = &i.series {
+            if let Some(n) = wanted.iter().find(|n| !known.contains(n)) {
+                return Err(Error::NotFound(format!("{IO} keeps no series {n}: it keeps {}", known.join(", "))));
+            }
+        }
+        let count = i.series.as_ref().map_or(known.len(), Vec::len).max(1);
+        let budget = (MAX_POINTS / count).max(2);
+        let points = Some(i.points.map_or(budget, |p| p.min(budget)));
+        let (mut series, mut since, mut sequence) = (vec![], None::<u64>, io.counted.sequence);
+        let mut first = true;
+        for h in io.histories.values() {
+            let chosen: Vec<String> = match &i.series {
+                None => held(h),
+                Some(wanted) => held(h).into_iter().filter(|n| wanted.contains(n)).collect(),
+            };
+            if chosen.is_empty() {
+                continue;
+            }
+            let a = h.answer(IO, Some(&chosen), i.seconds, points, now).map_err(|r| match r {
+                Refusal::Invalid(m) => Error::Invalid(m),
+                Refusal::NotFound(m) => Error::NotFound(m),
+            })?;
+            if first {
+                // Every disk's history folds in every reading of the history's clock: one sequence.
+                sequence = a["sequence"].as_u64().unwrap_or(sequence);
+                first = false;
+            }
+            if let Some(s) = a["since_ms"].as_u64() {
+                since = Some(since.map_or(s, |t| t.min(s)));
+            }
+            if let Some(list) = a["series"].as_array() {
+                series.extend(list.iter().cloned());
+            }
+        }
+        Ok(json!({
+            "schema": SCHEMA,
+            "stream": IO,
+            "sequence": sequence,
+            "since_ms": since,
+            "step_ms": self.config.history_step.as_millis() as u64,
+            "series": series,
+        }))
     }
 
     /// A stream was activated: it is given the present picture at once, so that its first sample is not
@@ -799,6 +968,10 @@ impl Storage {
                     Some(r) => r,
                     None => self.read_io(u).await?,
                 }
+            }
+            HISTORY => {
+                let i: HistoryInput = input(query, payload)?;
+                self.history(i, now_ms())?
             }
             HEALTH => {
                 let i: HealthInput = input(query, payload)?;

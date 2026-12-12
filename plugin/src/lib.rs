@@ -3,8 +3,10 @@
 //! for everything it holds, read-only.
 //!
 //! `backend` talks to UDisks2 and reads the kernel's files, and knows nothing of Yoke; `guard` says what a
-//! change would do and why it would be refused; `plugin` is the Plugin around both.
+//! change would do and why it would be refused; `plugin` is the Plugin around both; `history` the disks' recent I/O, kept in memory where the
+//! application asks for it.
 
 pub mod backend;
 pub mod guard;
+pub mod history;
 pub mod plugin;

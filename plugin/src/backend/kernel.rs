@@ -70,7 +70,7 @@ pub fn parse_diskstats(text: &str) -> Vec<DiskStat> {
         else {
             continue;
         };
-        out.push(DiskStat { name: f[2].to_string(), reads, sectors_read, writes, sectors_written, in_flight, io_ms });
+        out.push(DiskStat { name: f[2].to_string(), reads, sectors_read, writes, sectors_written, in_flight, io_ms, disk: false });
     }
     out
 }
@@ -120,7 +120,15 @@ pub fn read_swaps() -> Vec<String> {
 }
 
 pub fn read_diskstats() -> Option<Vec<DiskStat>> {
-    read("/proc/diskstats").map(|t| parse_diskstats(&t))
+    read("/proc/diskstats").map(|t| disks_named(parse_diskstats(&t), Path::new("/sys")))
+}
+
+/// The counters, each told whether it is a disk whole: one with a device of its own under `<sys>/block`.
+pub fn disks_named(mut stats: Vec<DiskStat>, sys: &Path) -> Vec<DiskStat> {
+    for s in &mut stats {
+        s.disk = sys.join("block").join(&s.name).join("device").exists();
+    }
+    stats
 }
 
 /// The device-mapper identity of `dm-N`, which says whether it is an unlocked volume or a logical one.

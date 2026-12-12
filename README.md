@@ -7,7 +7,7 @@ it reads the same picture from the kernel, and changes nothing.
 
 | | |
 | --- | --- |
-| questions | `storage.devices` (every drive and block device, with its sequence), `storage.mounts` `{all?}`, `storage.usage` and `storage.io` (the last reading, with its sequence), `storage.health` `{drive?}`, `storage.permissions`, `storage.plan` `{action, device, …}` |
+| questions | `storage.devices` (every drive and block device, with its sequence), `storage.mounts` `{all?}`, `storage.usage` and `storage.io` (the last reading, with its sequence), `storage.health` `{drive?}`, `storage.permissions`, `storage.plan` `{action, device, …}`, `storage.history` `{stream?, series?, seconds?, points?}` (the disks' recent I/O, where the application keeps it) |
 | commands | `storage.mount` `{device, options?}`, `storage.unmount`, `storage.lock`, `storage.eject`, `storage.power-off` `{device}`, `storage.unlock` `{device, passphrase}`, `storage.format` `{device, fstype, label?, plan, confirm}`, `storage.partition.create` `{device, offset?, size?, type?, name?, plan, confirm}` |
 | streams | `storage.devices`: every drive and device, whole, at every change UDisks2 signals; `storage.usage`: the free space of every filesystem mounted from a block device, read while it flows; `storage.io`: every device's reads, writes and busy time, read while it flows |
 | occurrences | `storage.drive.added`, `storage.mounted`, `storage.unmounted` (10), `storage.drive.removed` (10, or 30 when something on it was still mounted), `storage.space.low` (50), `storage.drive.failing` (70), `storage.job.finished` when a command acknowledged as still running ends |
@@ -54,10 +54,54 @@ message carries it, and a payload that does not parse is described by where it f
 holds.
 
 The application sets among the unit's arguments `--allow` and `--protect`, as many times as needed,
-`--io-interval-ms` (2000), `--usage-interval-ms` (10000) and `--space-low-percent` (10; 0 for never).
+`--io-interval-ms` (2000), `--usage-interval-ms` (10000), `--space-low-percent` (10; 0 for never),
+`--history-seconds` (0, no history; at most 604800) and `--history-step-ms` (10000; 1000 to 3600000). An
+operator grants `query.storage.history.answer` where the history is asked.
 
 `--backend udisks2|kernel` names the backend; unnamed, it is UDisks2 where it answers and the kernel
 where it does not.
+
+## The disks' recent I/O
+
+**Where the application asks for it, each disk keeps the recent history of its I/O in memory, and never
+on disk**: every reading for the last 15 minutes, then one point a minute holding the mean, the minimum
+and the maximum, back to `--history-seconds`. It is **off by default** (`--history-seconds` 0): kept, it
+is a wake-up where there is none, since the I/O is otherwise read only while `storage.io` flows. On, the
+counters are read every `--history-step-ms` (10000) whether or not anyone watches, and each such
+reading's rates are the mean over that step. Nothing is written anywhere, and a history starts again
+with the unit. Six hours at a reading every 10 s hold about 17 KiB a disk.
+
+**A disk whole, never a partition**: a device with a device of its own under `/sys/block`. A partition's
+I/O is its disk's already, and so is a volume's made of others — `dm-*` for an unlocked or logical
+volume, `md*` for an array — which are left out too; the stream still carries every device. Each disk
+keeps three **series**, named after it as `storage.io` names its fields: `<disk>.read_bps` and
+`<disk>.write_bps` in bytes a second, and `<disk>.busy_percent`, for instance `nvme0n1.read_bps`.
+
+`storage.history` takes optionally `stream` (`storage.io`, the one stream with a history), `series` (the
+names wanted; all when absent), `seconds` (the span back from now; all that is kept when absent) and
+`points` (at most how many points a series, 2 to 10,000). It answers
+
+    {"schema": 1, "stream": "storage.io", "sequence": 2160, "since_ms": …, "step_ms": 10000,
+     "series": [{"name": "nvme0n1.read_bps", "unit": "B/s", "points": [{"at_ms": …, "value": 524288}, …]}, …]}
+
+oldest first, the disks in the order of their names. A point that stands for one reading holds `at_ms`
+and `value`; one that stands for several — a minute of the older readings, or points folded together —
+holds their mean as `value`, and `min` and `max`. Where fewer points are asked than are kept, the span is
+cut into that many equal lengths of time and each is folded into one point; one answer holds at most
+10,000 points across its series, folded the same way where more are kept. A reading that measures
+nothing yet — a disk's first — gives no point. `since_ms` is the oldest moment any disk keeps; `step_ms`
+is how often the history reads.
+
+**A disk that comes starts its history at its first reading; a disk that goes takes its history with
+it**: a stick plugged in again starts anew, as a disk the Plugin had not seen.
+
+**An interface that opens a chart** subscribes to `storage.io`, then asks `storage.history`, and drops
+what the stream brings at or below the `sequence` the history was answered with: every reading counts in
+one sequence, the history's and the stream's alike, so the two join with no reading lost and none twice.
+
+A history the application keeps none of is failed as `unsupported`; a stream other than `storage.io`, or
+a series no disk keeps, as `not_found`; a payload it cannot read, as `invalid`; with neither UDisks2 nor
+the kernel's files, as `unavailable`.
 
 ## A host with no UDisks2
 

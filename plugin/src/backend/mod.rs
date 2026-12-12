@@ -224,6 +224,9 @@ pub struct DiskStat {
     pub sectors_written: u64,
     pub in_flight: u64,
     pub io_ms: u64,
+    /// Whether it is a disk, whole: a device of its own under `/sys/block`, not a partition and not a
+    /// volume made of others (`dm-*`, `md*`), whose I/O a disk already counts.
+    pub disk: bool,
 }
 
 /// A drive's health, as its own self-assessment and its sensors say it.

@@ -70,7 +70,8 @@ KERNEL=yoke-plugin-storage:the-watch.02
 app="$work/kernel"
 mkdir -p "$app"
 cp -r try/yoke.yaml try/plugins.yaml try/components try/manifests "$app/"
-sed -i 's|^    exec: components/plugins/storage$|&\n    args: ["--backend", "kernel"]|' "$app/yoke.yaml"
+# The same instance keeps a history, an hour read every second, which .03 asks.
+sed -i 's|^    exec: components/plugins/storage$|&\n    args: ["--backend", "kernel", "--history-seconds", "3600", "--history-step-ms", "1000"]|' "$app/yoke.yaml"
 # std: yoke-plugin-storage:the-watch.02
 kernel() { # <instance>; says why on a failure
   for capability in query.storage.devices.answer query.storage.mounts.answer query.storage.plan.answer; do
@@ -87,6 +88,20 @@ kernel() { # <instance>; says why on a failure
   said="$(echo '{"action":"format","device":"/dev/sda1","fstype":"ext4"}' | yoke unit ask storage storage.plan --input - --instance "$1" 2>&1)" && { echo "a format was planned: $said"; return 1; }
   grep -q 'unsupported' <<<"$said" || { echo "a format's plan was refused, but not as unsupported: $said"; return 1; }
 }
+HISTORY=yoke-plugin-storage:the-watch.03
+# std: yoke-plugin-storage:the-watch.03
+history() { # <instance>; says why on a failure
+  yoke plugin grant com.yoke.storage query.storage.history.answer --instance "$1" > /dev/null || { echo "the grant was refused"; return 1; }
+  yoke unit restart storage --instance "$1" > /dev/null || { echo "the unit did not restart"; return 1; }
+  sleep 5
+  local said
+  said="$(yoke unit ask storage storage.history --instance "$1" 2>&1)" || { echo "the history was refused: $said"; return 1; }
+  grep -q '"stream":"storage.io"' <<<"$said" || { echo "the answer is not the I/O's: $said"; return 1; }
+  grep -Eq '"sequence":[1-9]' <<<"$said" || { echo "the answer counts no reading: $said"; return 1; }
+  grep -q '"step_ms":1000' <<<"$said" || { echo "the answer is not at the step asked: $said"; return 1; }
+  grep -Eq '"name":"[a-z0-9]+\.read_bps"' <<<"$said" || { echo "the answer holds no disk's reads: $said"; return 1; }
+  ! grep -Eq '"name":"(sd[a-z]+[0-9]+|vd[a-z]+[0-9]+|nvme[0-9]+n[0-9]+p[0-9]+|mmcblk[0-9]+p[0-9]+)\.' <<<"$said" || { echo "a partition keeps a history: $said"; return 1; }
+}
 yoke app run --from "$app" > "$work/run2.log" 2>&1 &
 running=$!
 for _ in $(seq 1 30); do
@@ -95,10 +110,12 @@ for _ in $(seq 1 30); do
 done
 if ! grep -q 'is observable' "$work/run2.log"; then
   verdict2="FAIL  $KERNEL — the instance did not come up under $release: $(tail -n 3 "$work/run2.log" | tr '\n' ' ')"
+  verdict3="FAIL  $HISTORY — the instance did not come up under $release"
 else
   instance="$(sed -n '1s/ runs .*//p' "$work/run2.log" | head -n 1)"
   if kernel "$instance" > "$work/why"; then verdict2="pass  $KERNEL"; else verdict2="FAIL  $KERNEL — under $release: $(cat "$work/why")"; fi
+  if history "$instance" > "$work/why"; then verdict3="pass  $HISTORY"; else verdict3="FAIL  $HISTORY — under $release: $(cat "$work/why")"; fi
   kill -INT "$running" 2>/dev/null
   for _ in $(seq 1 30); do kill -0 "$running" 2>/dev/null || break; sleep 1; done
 fi
-finish "$verdict" "$verdict2"
+finish "$verdict" "$verdict2" "$verdict3"

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 
-use super::kernel::{dm_uuid, hwmon_temperature, kind_of, parse_diskstats, parse_mountinfo, parse_swaps};
+use super::kernel::{disks_named, dm_uuid, hwmon_temperature, kind_of, parse_diskstats, parse_mountinfo, parse_swaps};
 use super::{
     BlockDevice, DiskStat, Drive, FormatRequest, Health, Kind, MountEntry, PartitionRequest, Permission, Secret, Snapshot,
     Space, StorageBackend, StorageError,
@@ -420,7 +420,7 @@ impl StorageBackend for Kernel {
 
     fn diskstats(&self) -> Result<Vec<DiskStat>, StorageError> {
         read(self.roots.proc.join("diskstats"))
-            .map(|t| parse_diskstats(&t))
+            .map(|t| disks_named(parse_diskstats(&t), &self.roots.sys))
             .ok_or_else(|| StorageError::Unavailable("the I/O counters cannot be read".into()))
     }
 
@@ -500,7 +500,7 @@ mod tests {
         put(r, "proc/self/mountinfo", "22 1 179:2 / / rw,relatime - ext4 /dev/mmcblk0p2 rw\n23 22 0:5 / /proc rw - proc proc rw\n");
         put(r, "proc/partitions", "major minor  #blocks  name\n\n 179 0 15267840 mmcblk0\n");
         put(r, "proc/mdstat", "Personalities : [raid1]\nmd0 : active raid1 sda1[1] mmcblk0p1[0]\n      65472 blocks [2/1] [U_]\n\nunused devices: <none>\n");
-        put(r, "proc/diskstats", " 179 0 mmcblk0 10 0 80 5 20 0 160 9 0 14 14 0 0\n");
+        put(r, "proc/diskstats", " 179 0 mmcblk0 10 0 80 5 20 0 160 9 0 14 14 0 0\n 179 2 mmcblk0p2 10 0 80 5 20 0 160 9 0 14 14 0 0\n");
         let roots = Roots { sys: r.join("sys"), proc: r.join("proc"), udev: r.join("run/udev/data") };
         (t, roots)
     }
@@ -551,7 +551,9 @@ mod tests {
         let k = Kernel::at(roots).unwrap();
         assert!(matches!(k.mount("/dev/sda1", None).await, Err(StorageError::Unsupported(_))));
         assert!(matches!(k.format(&FormatRequest { device: "/dev/sda1".into(), fstype: "ext4".into(), label: None }).await, Err(StorageError::Unsupported(_))));
-        assert_eq!(k.diskstats().unwrap()[0].name, "mmcblk0");
+        let stats = k.diskstats().unwrap();
+        assert_eq!((stats[0].name.as_str(), stats[0].disk), ("mmcblk0", true));
+        assert_eq!((stats[1].name.as_str(), stats[1].disk), ("mmcblk0p2", false), "a partition is no disk whole");
         assert_eq!(k.mounts().unwrap().iter().filter(|m| !m.pseudo).count(), 1);
         assert!(k.read_only());
         let empty = tempfile::tempdir().unwrap();
